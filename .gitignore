@@ -1,0 +1,10 @@
+# downloaded sources, firmware and build output
+/work/
+/out/
+# YOUR tablet's data: backup, addresses, SSH key. Never commit or share.
+/private/
+*.img
+*.img.gz
+*.bin
+*.hcd
+*.tar.*

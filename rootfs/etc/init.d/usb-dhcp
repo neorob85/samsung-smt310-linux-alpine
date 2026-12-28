@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+# DHCP for the PC connected with the USB cable
+name="usb-dhcp"
+command="/usr/sbin/udhcpd"
+command_args="-f /etc/udhcpd.conf"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+depend() { need net; }
+start_pre() { touch /run/udhcpd.leases; }

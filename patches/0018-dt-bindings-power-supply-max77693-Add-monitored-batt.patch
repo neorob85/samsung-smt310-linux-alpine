@@ -1,0 +1,43 @@
+From 54b7cae5e2de70b919143d6bd0ffd1184cbebccf Mon Sep 17 00:00:00 2001
+From: Artur Weber <aweber.kernel@gmail.com>
+Date: Mon, 27 May 2024 19:20:43 +0200
+Subject: [PATCH 18/37] dt-bindings: power: supply: max77693: Add
+ monitored-battery property
+
+Add the monitored-battery property, so that its constant charge current
+property can be used to specify the current limit to use for fast charge
+(when plugged into a wall charger).
+
+Reviewed-by: Krzysztof Kozlowski <krzysztof.kozlowski@linaro.org>
+Signed-off-by: Artur Weber <aweber.kernel@gmail.com>
+---
+ .../devicetree/bindings/power/supply/maxim,max77693.yaml | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/power/supply/maxim,max77693.yaml b/Documentation/devicetree/bindings/power/supply/maxim,max77693.yaml
+index f5fd53deb..2f4437daf 100644
+--- a/Documentation/devicetree/bindings/power/supply/maxim,max77693.yaml
++++ b/Documentation/devicetree/bindings/power/supply/maxim,max77693.yaml
+@@ -16,10 +16,19 @@ description: |
+   See also Documentation/devicetree/bindings/mfd/maxim,max77693.yaml for
+   additional information and example.
+ 
++allOf:
++  - $ref: power-supply.yaml#
++
+ properties:
+   compatible:
+     const: maxim,max77693-charger
+ 
++  monitored-battery:
++    description:
++      Phandle to "simple-battery"-compatible battery node.
++      The constant-charge-current-max-microamps property of the battery
++      node is used to specify the fast charge current.
++
+   maxim,constant-microvolt:
+     description: |
+       Battery constant voltage in uV. The charger will operate in fast
+-- 
+2.47.3
+

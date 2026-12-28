@@ -1,0 +1,4 @@
+#!/bin/sh
+# Root shell on the USB serial port, without a password: whoever has the cable has the tablet.
+while [ ! -c /dev/ttyGS0 ]; do sleep 5; done
+exec /sbin/getty -L -n -l /bin/sh 115200 ttyGS0 vt100

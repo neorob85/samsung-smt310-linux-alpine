@@ -1,0 +1,6 @@
+# D-Bus goes to the background before its socket exists: iwd, started right after, would fail.
+start_post() {
+	local i=0
+	while [ ! -S /run/dbus/system_bus_socket ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+	[ -S /run/dbus/system_bus_socket ]
+}

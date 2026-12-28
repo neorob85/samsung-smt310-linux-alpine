@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+# First boot only: grow the file system to the whole partition, then remove itself from the runlevel.
+description="Grow the file system to the partition"
+depend() { need localmount; }
+start() {
+	local d; d=$(findfs LABEL=alpine) || return 1
+	ebegin "Growing $d"
+	resize2fs "$d" >/var/log/expand-rootfs.log 2>&1 && rc-update -q del expand-rootfs default
+	eend $?
+}

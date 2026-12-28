@@ -1,0 +1,69 @@
+#!/bin/busybox sh
+# Initramfs for the Samsung SM-T310. It does not write to the eMMC.
+# 1. sets up USB: network (172.16.42.1) and serial port
+# 2. starts the file system labelled "alpine", if there is one
+# 3. otherwise rescue mode: root shell on the USB serial port; "touch /tmp/retry" searches again
+/bin/busybox --install -s /bin
+export PATH=/bin HOME=/ TERM=linux
+mkdir -p /proc /sys /dev /tmp /r
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+log() { echo "smt310-init: $*" > /dev/kmsg; }
+log "started, kernel $(uname -r)"
+
+usb() {
+	mount -t configfs configfs /sys/kernel/config 2>/dev/null
+	G=/sys/kernel/config/usb_gadget/g1
+	mkdir "$G" || return 1
+	echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct
+	mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409
+	echo Samsung > $G/strings/0x409/manufacturer
+	echo "SM-T310 Alpine" > $G/strings/0x409/product
+	echo smt310 > $G/strings/0x409/serialnumber
+	echo "network + serial" > $G/configs/c.1/strings/0x409/configuration
+	mkdir $G/functions/ncm.usb0 $G/functions/acm.0
+	echo 02:73:10:00:00:01 > $G/functions/ncm.usb0/dev_addr
+	echo 02:73:10:00:00:02 > $G/functions/ncm.usb0/host_addr
+	ln -s $G/functions/ncm.usb0 $G/functions/acm.0 $G/configs/c.1/
+	i=0; U=
+	while [ $i -lt 20 ]; do
+		U=$(ls /sys/class/udc 2>/dev/null | head -n1); [ -n "$U" ] && break
+		sleep 0.2; i=$((i + 1))
+	done
+	[ -n "$U" ] || { log "USB: no controller"; return; }
+	echo "$U" > $G/UDC && { log "USB ready on $U: network and serial"; return; }
+	# if the controller cannot do both, only the network
+	rm $G/configs/c.1/acm.0; rmdir $G/functions/acm.0
+	echo "$U" > $G/UDC && log "USB ready on $U: network only"
+}
+usb || log "USB not set up"
+
+search() {
+	i=0; D=
+	while [ $i -lt 30 ]; do
+		D=$(findfs LABEL=alpine 2>/dev/null) && [ -n "$D" ] && break
+		sleep 0.5; i=$((i + 1))
+	done
+	[ -n "$D" ] || { log "no file system labelled alpine"; return; }
+	mount -t ext4 -o noatime "$D" /r || { log "cannot mount $D"; return; }
+	if [ -x /r/sbin/init ] || [ -L /r/sbin/init ]; then
+		log "starting Alpine from $D"
+		umount /dev/pts; umount /sys/kernel/config
+		mount --move /proc /r/proc; mount --move /sys /r/sys; mount --move /dev /r/dev
+		exec switch_root /r /sbin/init
+	fi
+	log "$D: no /sbin/init"; umount /r
+}
+search
+
+log "RESCUE MODE: Alpine not found. USB serial port or network 172.16.42.1"
+printf '\n\n  SM-T310 - rescue mode\n  Connect the USB cable to a PC\n\n' > /dev/tty0
+ifconfig lo 127.0.0.1 up
+ifconfig usb0 172.16.42.1 netmask 255.255.255.0 up
+while :; do
+	[ -c /dev/ttyGS0 ] && setsid sh -c 'exec sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1'
+	[ -e /tmp/retry ] && { rm /tmp/retry; search; }
+	sleep 1
+done

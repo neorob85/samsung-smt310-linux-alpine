@@ -1,0 +1,4 @@
+# restart it if it exits
+supervisor="supervise-daemon"
+respawn_delay=3
+respawn_max=0

@@ -1,0 +1,31 @@
+#!/sbin/openrc-run
+# The chip starts with a generic address: set this tablet's own (/etc/conf.d/bt-address) before BlueZ starts.
+description="Set the tablet's Bluetooth address"
+depend() { need localmount; after udev udev-trigger modules; before bluetooth; }
+
+m() { timeout 8 btmgmt --index 0 "$@" </dev/null 2>/dev/null; }
+# address in use, read from the kernel
+current() { m info | sed -n 's/.*addr \([0-9A-Fa-f:]\{17\}\).*/\1/p' | head -n1 | tr a-f A-F; }
+# wait up to 15 s for the controller (loading its firmware takes a few seconds)
+wait_controller() {
+	local i=0
+	while [ $i -lt 75 ]; do a=$(current); [ -n "$a" ] && return 0; sleep 0.2; i=$((i + 1)); done
+	return 1
+}
+
+start() {
+	local a=
+	[ -n "$BT_ADDR" ] || return 0
+	ebegin "Bluetooth address $BT_ADDR"
+	wait_controller
+	if [ -n "$a" ] && [ "$a" != "$BT_ADDR" ]; then
+		# For about 2 s after it is set up, the controller is on and waits to be turned off
+		# automatically. If the address arrives then, the kernel loses the controller. Turning it
+		# on and off explicitly avoids that.
+		m power on >/dev/null; m power off >/dev/null
+		m public-addr "$BT_ADDR" >/dev/null
+		wait_controller
+	fi
+	[ "$a" = "$BT_ADDR" ] || ewarn "not set (in use: ${a:-none})"
+	eend 0
+}
