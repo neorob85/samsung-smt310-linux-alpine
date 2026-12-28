@@ -21,14 +21,15 @@ screen. There is no desktop.
 | Display (800×1280), backlight | ✅ native driver (`exynos-drm`) |
 | GPU (Mali-400) | ✅ `lima`, OpenGL ES 2.0 with Mesa; tested with a full-screen program |
 | Video decoder (H.264) | ✅ `s5p-mfc`, tested with a 640×360 camera stream |
-| Touch, buttons | detected, input devices present; not checked one by one |
+| Touch | ✅ |
+| Buttons | detected, not checked one by one |
 | eMMC | ✅ |
 | Wi-Fi (2.4 and 5 GHz) | ✅ |
 | Bluetooth | ✅ scan, BLE connection and classic data transfer tested with a PC. Keyboards, mice and remotes: enabled, not tested. Audio: not set up |
 | USB to a PC | ✅ serial + network, with DHCP for the PC |
 | Charging, battery level | ✅ also from a PC |
 | Clock, temperature, CPU frequency | ✅ |
-| Sound (WM1811) | card detected, mixer settings included; not listened to |
+| Sound (WM1811) | ✅ built-in speaker, with the included mixer settings; headphones and microphone not tested |
 | Accelerometer, magnetometer, light sensor | detected, values not checked |
 | microSD, USB host (OTG), suspend | not tested |
 | Cameras, GPS, infrared | ❌ no driver |
