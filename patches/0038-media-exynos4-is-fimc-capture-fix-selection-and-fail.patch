@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:00:00 +0100
+Subject: [PATCH 38/41] media: exynos4-is: fimc-capture: fix selection and
+ failed stream start
+
+Two fixes in the FIMC capture driver:
+
+- The subdev get/set_selection handlers looked up the crop and compose
+  rectangles of the subdev state for ACTIVE requests too, where no state
+  is passed, which triggers a WARN in __v4l2_subdev_state_get_compose()
+  (for example with "media-ctl --get-v4l2" on a FIMC pad). Use the state
+  only for TRY requests.
+
+- When the sensor fails to start streaming, start_streaming() returned
+  the error but left ST_CAPT_PEND/ST_CAPT_STREAM set and the buffers
+  owned by the driver. vb2 warned, and every later VIDIOC_STREAMON
+  failed with -EBUSY until reboot. Stop the hardware, clear the state and
+  give the buffers back as QUEUED.
+---
+ .../samsung/exynos4-is/fimc-capture.c         | 55 ++++++++++++++++---
+ 1 file changed, 47 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/samsung/exynos4-is/fimc-capture.c b/drivers/media/platform/samsung/exynos4-is/fimc-capture.c
+index d85811f4b..b4cc1eef2 100644
+--- a/drivers/media/platform/samsung/exynos4-is/fimc-capture.c
++++ b/drivers/media/platform/samsung/exynos4-is/fimc-capture.c
+@@ -256,6 +256,37 @@ void fimc_capture_irq_handler(struct fimc_dev *fimc, int deq_buf)
+ }
+ 
+ 
++/*
++ * The pipeline did not start: stop the hardware, clear the state, so that
++ * the next VIDIOC_STREAMON does not fail with -EBUSY, and give the buffers
++ * back to vb2 in the queued state, as start_streaming() must.
++ */
++static void fimc_capture_abort_start(struct fimc_dev *fimc)
++{
++	struct fimc_vid_cap *cap = &fimc->vid_cap;
++	struct fimc_vid_buffer *buf;
++	unsigned long flags;
++
++	spin_lock_irqsave(&fimc->slock, flags);
++	fimc_deactivate_capture(fimc);
++	fimc->state &= ~(1 << ST_CAPT_RUN | 1 << ST_CAPT_SHUT |
++			 1 << ST_CAPT_STREAM | 1 << ST_CAPT_ISP_STREAM |
++			 1 << ST_CAPT_PEND);
++
++	while (!list_empty(&cap->pending_buf_q)) {
++		buf = fimc_pending_queue_pop(cap);
++		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_QUEUED);
++	}
++	while (!list_empty(&cap->active_buf_q)) {
++		buf = fimc_active_queue_pop(cap);
++		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_QUEUED);
++	}
++
++	fimc_hw_reset(fimc);
++	cap->buf_index = 0;
++	spin_unlock_irqrestore(&fimc->slock, flags);
++}
++
+ static int start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct fimc_ctx *ctx = q->drv_priv;
+@@ -280,8 +311,12 @@ static int start_streaming(struct vb2_queue *q, unsigned int count)
+ 	    !test_and_set_bit(ST_CAPT_STREAM, &fimc->state)) {
+ 		fimc_activate_capture(ctx);
+ 
+-		if (!test_and_set_bit(ST_CAPT_ISP_STREAM, &fimc->state))
+-			return fimc_pipeline_call(&vid_cap->ve, set_stream, 1);
++		if (!test_and_set_bit(ST_CAPT_ISP_STREAM, &fimc->state)) {
++			ret = fimc_pipeline_call(&vid_cap->ve, set_stream, 1);
++			if (ret)
++				fimc_capture_abort_start(fimc);
++			return ret;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -1582,7 +1617,7 @@ static int fimc_subdev_get_selection(struct v4l2_subdev *sd,
+ 	struct fimc_ctx *ctx = fimc->vid_cap.ctx;
+ 	const struct fimc_frame *f = &ctx->s_frame;
+ 	struct v4l2_rect *r = &sel->r;
+-	struct v4l2_rect *try_sel;
++	struct v4l2_rect *try_sel = NULL;
+ 
+ 	if (sel->pad == FIMC_SD_PAD_SOURCE)
+ 		return -EINVAL;
+@@ -1602,10 +1637,12 @@ static int fimc_subdev_get_selection(struct v4l2_subdev *sd,
+ 		return 0;
+ 
+ 	case V4L2_SEL_TGT_CROP:
+-		try_sel = v4l2_subdev_state_get_crop(sd_state, sel->pad);
++		if (sel->which == V4L2_SUBDEV_FORMAT_TRY)
++			try_sel = v4l2_subdev_state_get_crop(sd_state, sel->pad);
+ 		break;
+ 	case V4L2_SEL_TGT_COMPOSE:
+-		try_sel = v4l2_subdev_state_get_compose(sd_state, sel->pad);
++		if (sel->which == V4L2_SUBDEV_FORMAT_TRY)
++			try_sel = v4l2_subdev_state_get_compose(sd_state, sel->pad);
+ 		f = &ctx->d_frame;
+ 		break;
+ 	default:
+@@ -1638,7 +1675,7 @@ static int fimc_subdev_set_selection(struct v4l2_subdev *sd,
+ 	struct fimc_ctx *ctx = fimc->vid_cap.ctx;
+ 	struct fimc_frame *f = &ctx->s_frame;
+ 	struct v4l2_rect *r = &sel->r;
+-	struct v4l2_rect *try_sel;
++	struct v4l2_rect *try_sel = NULL;
+ 	unsigned long flags;
+ 
+ 	if (sel->pad == FIMC_SD_PAD_SOURCE)
+@@ -1649,10 +1686,12 @@ static int fimc_subdev_set_selection(struct v4l2_subdev *sd,
+ 
+ 	switch (sel->target) {
+ 	case V4L2_SEL_TGT_CROP:
+-		try_sel = v4l2_subdev_state_get_crop(sd_state, sel->pad);
++		if (sel->which == V4L2_SUBDEV_FORMAT_TRY)
++			try_sel = v4l2_subdev_state_get_crop(sd_state, sel->pad);
+ 		break;
+ 	case V4L2_SEL_TGT_COMPOSE:
+-		try_sel = v4l2_subdev_state_get_compose(sd_state, sel->pad);
++		if (sel->which == V4L2_SUBDEV_FORMAT_TRY)
++			try_sel = v4l2_subdev_state_get_compose(sd_state, sel->pad);
+ 		f = &ctx->d_frame;
+ 		break;
+ 	default:

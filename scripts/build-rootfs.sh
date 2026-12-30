@@ -21,7 +21,7 @@ WIFI_MAC= BT_ADDR=
 umask 022; mkdir -p "$OUT"; R=$(mktemp -d "$WORK/rootfs-XXXXXX"); chmod 755 "$R"; trap 'rm -rf "$R" "$WORK/alpine.img"' EXIT
 PKG="alpine-base openrc busybox-openrc busybox-extras eudev udev-init-scripts-openrc kmod dbus iwd iwd-openrc bluez bluez-openrc bluez-btmgmt
  openresolv wireless-regdb openssh-server openssh-server-common-openrc tzdata ca-certificates e2fsprogs e2fsprogs-extra
- zram-init zram-init-openrc i2c-tools evtest alsa-utils alsa-ucm-conf linux-firmware-s5p-mfc"
+ zram-init zram-init-openrc i2c-tools evtest v4l-utils alsa-utils alsa-ucm-conf linux-firmware-s5p-mfc"
 "$APK" --root "$R" --initdb --arch armv7 --keys-dir "$ROOT/keys/alpine" \
 	-X "$ALPINE_MIRROR/$ALPINE/main" -X "$ALPINE_MIRROR/$ALPINE/community" --update-cache add $PKG ${EXTRA_PACKAGES:-}
 printf '%s\n' "https://dl-cdn.alpinelinux.org/alpine/$ALPINE/main" "https://dl-cdn.alpinelinux.org/alpine/$ALPINE/community" > "$R/etc/apk/repositories"
@@ -34,7 +34,7 @@ grep -qx 'Name = smt310' "$R/etc/bluetooth/main.conf" || die "cannot set the Blu
 [ -e "$R/usr/share/zoneinfo/$TIMEZONE" ] || die "unknown time zone: $TIMEZONE"
 ln -sf "/usr/share/zoneinfo/$TIMEZONE" "$R/etc/localtime"; echo "$TIMEZONE" > "$R/etc/timezone"
 cp -r "$ROOT"/rootfs/. "$R/"; mkdir -p "$R/etc/udev/rules.d"
-chmod 755 "$R"/etc/init.d/{bt-address,expand-rootfs,usb-dhcp} "$R/usr/local/sbin/usb-serial-shell"
+chmod 755 "$R"/etc/init.d/{bt-address,expand-rootfs,usb-dhcp} "$R/usr/local/sbin/usb-serial-shell" "$R/usr/local/bin/camera-setup"
 mkdir -p "$R/root/.ssh"; chmod 700 "$R/root" "$R/root/.ssh"; install -m600 "$KEY" "$R/root/.ssh/authorized_keys"
 # this tablet's own addresses: the drivers do not read them from EFS
 if [ -n "$WIFI_MAC" ]; then

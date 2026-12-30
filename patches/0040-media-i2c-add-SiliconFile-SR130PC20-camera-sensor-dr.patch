@@ -1,0 +1,1751 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: neorob85 <15906470+neorob85@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:00:00 +0100
+Subject: [PATCH 40/41] media: i2c: add SiliconFile SR130PC20 camera sensor
+ driver
+
+The SR130PC20 is a 1.3 Mpx sensor with its own ISP, used as the front
+camera of the Samsung Galaxy Tab 3 8.0 (SM-T310). It outputs YUV 4:2:2 on
+one MIPI CSI-2 lane.
+
+The power sequence and the register tables come from the Samsung GPL
+kernel for this tablet (sr130pc20*.c, Copyright (C) 2012 Samsung
+Electronics).
+
+Supported preview sizes: 640x480, 640x360, 352x288, 320x240.
+---
+ drivers/media/i2c/Kconfig          |   10 +
+ drivers/media/i2c/Makefile         |    1 +
+ drivers/media/i2c/sr130pc20.c      |  488 ++++++++++++
+ drivers/media/i2c/sr130pc20_regs.h | 1194 ++++++++++++++++++++++++++++
+ 4 files changed, 1693 insertions(+)
+ create mode 100644 drivers/media/i2c/sr130pc20.c
+ create mode 100644 drivers/media/i2c/sr130pc20_regs.h
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 8222b6615..07273e48c 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -813,6 +813,16 @@ config VIDEO_S5KJN1
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called s5kjn1.
+ 
++config VIDEO_SR130PC20
++	tristate "SiliconFile SR130PC20 sensor support"
++	help
++	  This is a V4L2 sensor driver for the SiliconFile SR130PC20
++	  1.3 Mpx camera sensor with an embedded image signal processor,
++	  used in the Samsung Galaxy Tab 3 8.0.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called sr130pc20.
++
+ config VIDEO_T4KA3
+ 	tristate "Toshiba T4KA3 sensor support"
+ 	depends on ACPI || COMPILE_TEST
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 4e3ed2020..85156aba3 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -140,6 +140,7 @@ obj-$(CONFIG_VIDEO_SAA7127) += saa7127.o
+ obj-$(CONFIG_VIDEO_SAA717X) += saa717x.o
+ obj-$(CONFIG_VIDEO_SAA7185) += saa7185.o
+ obj-$(CONFIG_VIDEO_SONY_BTF_MPX) += sony-btf-mpx.o
++obj-$(CONFIG_VIDEO_SR130PC20) += sr130pc20.o
+ obj-$(CONFIG_VIDEO_ST_MIPID02) += st-mipid02.o
+ obj-$(CONFIG_VIDEO_T4KA3) += t4ka3.o
+ obj-$(CONFIG_VIDEO_TC358743) += tc358743.o
+diff --git a/drivers/media/i2c/sr130pc20.c b/drivers/media/i2c/sr130pc20.c
+new file mode 100644
+index 000000000..ad7544232
+--- /dev/null
++++ b/drivers/media/i2c/sr130pc20.c
+@@ -0,0 +1,488 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Driver for the SiliconFile SR130PC20 1.3 Mpx camera sensor with built-in ISP.
++ *
++ * The sensor sends YUV 4:2:2 over one MIPI CSI-2 lane. It is used as the
++ * front camera of the Samsung Galaxy Tab 3 8.0 (SM-T310). The register
++ * settings come from Samsung's GPL kernel for that tablet
++ * (drivers/media/video/sr130pc20*.c, Copyright (C) 2012 Samsung Electronics).
++ *
++ * The registers are 8 bit, in pages selected with register 0x03.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#include "sr130pc20_regs.h"
++
++#define SR130PC20_REG_PAGE	0x03
++#define SR130PC20_REG_CHIP_ID	0x04	/* page 0 */
++#define SR130PC20_CHIP_ID	0xc1
++#define SR130PC20_DELAY		0xff	/* register 0xff: sleep value * 10 ms */
++
++#define SR130PC20_MCLK_FREQ	24000000
++
++static const char * const sr130pc20_supply_names[] = {
++	"vddisp",	/* 1.2 V, shared with the rear camera */
++	"vddio",	/* 1.8 V */
++	"vdda",		/* 2.8 V */
++	"vddcore",	/* 1.8 V */
++};
++
++#define SR130PC20_NUM_SUPPLIES ARRAY_SIZE(sr130pc20_supply_names)
++
++struct sr130pc20_mode {
++	u32 width;
++	u32 height;
++	const u16 *regs;
++	unsigned int num_regs;
++};
++
++#define MODE(w, h, t) { w, h, t, ARRAY_SIZE(t) }
++
++static const struct sr130pc20_mode sr130pc20_modes[] = {
++	MODE(640, 480, sr130pc20_640_480),
++	MODE(640, 360, sr130pc20_640_360),
++	MODE(352, 288, sr130pc20_352_288),
++	MODE(320, 240, sr130pc20_320_240),
++};
++
++/* see the comment in isx012.c */
++#define SR130PC20_MBUS_CODE	MEDIA_BUS_FMT_VYUY8_2X8
++
++struct sr130pc20 {
++	struct device *dev;
++	struct i2c_client *client;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct clk *clk;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *standby_gpio;
++	struct regulator_bulk_data supplies[SR130PC20_NUM_SUPPLIES];
++
++	const struct sr130pc20_mode *mode;
++	bool initialized;
++	bool streaming;
++};
++
++static inline struct sr130pc20 *to_sr130pc20(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct sr130pc20, sd);
++}
++
++static int sr130pc20_write(struct sr130pc20 *s, u8 reg, u8 val)
++{
++	int ret, retry = 3;
++
++	do {
++		ret = i2c_smbus_write_byte_data(s->client, reg, val);
++		if (!ret)
++			return 0;
++	} while (--retry);
++
++	dev_err(s->dev, "write 0x%02x to 0x%02x failed: %d\n", val, reg, ret);
++	return ret;
++}
++
++static int sr130pc20_read(struct sr130pc20 *s, u8 reg, u8 *val)
++{
++	int ret = i2c_smbus_read_byte_data(s->client, reg);
++
++	if (ret < 0) {
++		dev_err(s->dev, "read of 0x%02x failed: %d\n", reg, ret);
++		return ret;
++	}
++	*val = ret;
++	return 0;
++}
++
++/* Tables of (register << 8 | value) */
++static int sr130pc20_write_table(struct sr130pc20 *s, const u16 *regs, unsigned int n)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < n; i++) {
++		u8 reg = regs[i] >> 8, val = regs[i] & 0xff;
++
++		if (reg == SR130PC20_DELAY) {
++			msleep(val * 10);
++			continue;
++		}
++		ret = sr130pc20_write(s, reg, val);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int sr130pc20_read_id(struct sr130pc20 *s, u8 *id)
++{
++	return sr130pc20_write(s, SR130PC20_REG_PAGE, 0x00) ?:
++	       sr130pc20_read(s, SR130PC20_REG_CHIP_ID, id);
++}
++
++static int sr130pc20_power_on(struct device *dev)
++{
++	struct sr130pc20 *s = to_sr130pc20(dev_get_drvdata(dev));
++	int ret, i;
++
++	gpiod_set_value_cansleep(s->reset_gpio, 1);
++	gpiod_set_value_cansleep(s->standby_gpio, 1);
++
++	/* Samsung's sr130pc20_power_on() for the Tab 3 */
++	for (i = 0; i < SR130PC20_NUM_SUPPLIES; i++) {
++		ret = regulator_enable(s->supplies[i].consumer);
++		if (ret)
++			goto err_supplies;
++		usleep_range(10, 20);
++	}
++	usleep_range(300, 400);
++
++	gpiod_set_value_cansleep(s->standby_gpio, 0);
++	usleep_range(20, 40);
++
++	ret = clk_prepare_enable(s->clk);
++	if (ret)
++		goto err_supplies;
++	usleep_range(11000, 12000);
++
++	gpiod_set_value_cansleep(s->reset_gpio, 0);
++	usleep_range(1100, 1200);
++
++	s->initialized = false;
++	return 0;
++
++err_supplies:
++	gpiod_set_value_cansleep(s->standby_gpio, 1);
++	while (--i >= 0)
++		regulator_disable(s->supplies[i].consumer);
++	return ret;
++}
++
++static int sr130pc20_power_off(struct device *dev)
++{
++	struct sr130pc20 *s = to_sr130pc20(dev_get_drvdata(dev));
++	int i;
++
++	gpiod_set_value_cansleep(s->reset_gpio, 1);
++	usleep_range(1000, 1100);
++	clk_disable_unprepare(s->clk);
++	usleep_range(50, 100);
++	gpiod_set_value_cansleep(s->standby_gpio, 1);
++
++	for (i = SR130PC20_NUM_SUPPLIES - 1; i >= 0; i--) {
++		regulator_disable(s->supplies[i].consumer);
++		usleep_range(500, 600);
++	}
++
++	s->initialized = false;
++	return 0;
++}
++
++static int sr130pc20_start_streaming(struct sr130pc20 *s)
++{
++	int ret;
++	u8 id;
++
++	ret = pm_runtime_resume_and_get(s->dev);
++	if (ret < 0)
++		return ret;
++
++	if (!s->initialized) {
++		ret = sr130pc20_read_id(s, &id) ?:
++		      sr130pc20_write_table(s, sr130pc20_init_regs,
++					    ARRAY_SIZE(sr130pc20_init_regs));
++		if (ret)
++			goto err;
++		s->initialized = true;
++	}
++
++	/* the preview mode table ends by leaving the sleep mode */
++	ret = sr130pc20_write_table(s, s->mode->regs, s->mode->num_regs) ?:
++	      sr130pc20_write_table(s, sr130pc20_preview_mode,
++				    ARRAY_SIZE(sr130pc20_preview_mode));
++	if (ret)
++		goto err;
++
++	s->streaming = true;
++	return 0;
++
++err:
++	dev_err(s->dev, "cannot start streaming: %d\n", ret);
++	s->initialized = false;
++	pm_runtime_put_autosuspend(s->dev);
++	return ret;
++}
++
++static void sr130pc20_stop_streaming(struct sr130pc20 *s)
++{
++	s->streaming = false;
++	sr130pc20_write_table(s, sr130pc20_stop_stream, ARRAY_SIZE(sr130pc20_stop_stream));
++	pm_runtime_put_autosuspend(s->dev);
++}
++
++static int sr130pc20_s_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct sr130pc20 *s = to_sr130pc20(sd);
++	struct v4l2_subdev_state *state;
++	int ret = 0;
++
++	state = v4l2_subdev_lock_and_get_active_state(sd);
++
++	if (enable && !s->streaming)
++		ret = sr130pc20_start_streaming(s);
++	else if (!enable && s->streaming)
++		sr130pc20_stop_streaming(s);
++
++	v4l2_subdev_unlock_state(state);
++	return ret;
++}
++
++static int sr130pc20_enum_mbus_code(struct v4l2_subdev *sd,
++				    struct v4l2_subdev_state *state,
++				    struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++
++	code->code = SR130PC20_MBUS_CODE;
++	return 0;
++}
++
++static int sr130pc20_enum_frame_size(struct v4l2_subdev *sd,
++				     struct v4l2_subdev_state *state,
++				     struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index >= ARRAY_SIZE(sr130pc20_modes) || fse->code != SR130PC20_MBUS_CODE)
++		return -EINVAL;
++
++	fse->min_width = fse->max_width = sr130pc20_modes[fse->index].width;
++	fse->min_height = fse->max_height = sr130pc20_modes[fse->index].height;
++	return 0;
++}
++
++static void sr130pc20_fill_format(struct v4l2_mbus_framefmt *fmt,
++				  const struct sr130pc20_mode *mode)
++{
++	fmt->width = mode->width;
++	fmt->height = mode->height;
++	fmt->code = SR130PC20_MBUS_CODE;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_JPEG;
++	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
++	fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
++}
++
++static int sr130pc20_set_fmt(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state,
++			     struct v4l2_subdev_format *format)
++{
++	struct sr130pc20 *s = to_sr130pc20(sd);
++	const struct sr130pc20_mode *mode;
++
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && s->streaming)
++		return -EBUSY;
++
++	mode = v4l2_find_nearest_size(sr130pc20_modes, ARRAY_SIZE(sr130pc20_modes),
++				      width, height, format->format.width,
++				      format->format.height);
++	sr130pc20_fill_format(&format->format, mode);
++	*v4l2_subdev_state_get_format(state, 0) = format->format;
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE)
++		s->mode = mode;
++	return 0;
++}
++
++static int sr130pc20_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *state)
++{
++	sr130pc20_fill_format(v4l2_subdev_state_get_format(state, 0), &sr130pc20_modes[0]);
++	return 0;
++}
++
++static const struct v4l2_subdev_video_ops sr130pc20_video_ops = {
++	.s_stream = sr130pc20_s_stream,
++};
++
++static const struct v4l2_subdev_pad_ops sr130pc20_pad_ops = {
++	.enum_mbus_code = sr130pc20_enum_mbus_code,
++	.enum_frame_size = sr130pc20_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = sr130pc20_set_fmt,
++};
++
++static const struct v4l2_subdev_ops sr130pc20_subdev_ops = {
++	.video = &sr130pc20_video_ops,
++	.pad = &sr130pc20_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops sr130pc20_internal_ops = {
++	.init_state = sr130pc20_init_state,
++};
++
++static int sr130pc20_check_endpoint(struct device *dev)
++{
++	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
++	struct fwnode_handle *fwnode;
++	int ret;
++
++	fwnode = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
++	if (!fwnode)
++		return dev_err_probe(dev, -EINVAL, "no endpoint\n");
++
++	ret = v4l2_fwnode_endpoint_parse(fwnode, &ep);
++	fwnode_handle_put(fwnode);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot parse the endpoint\n");
++	if (ep.bus.mipi_csi2.num_data_lanes != 1)
++		return dev_err_probe(dev, -EINVAL, "only 1 data lane is supported\n");
++	return 0;
++}
++
++static int sr130pc20_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct sr130pc20 *s;
++	u32 freq = SR130PC20_MCLK_FREQ;
++	int ret, i;
++	u8 id;
++
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	s->dev = dev;
++	s->client = client;
++	s->mode = &sr130pc20_modes[0];
++
++	ret = sr130pc20_check_endpoint(dev);
++	if (ret)
++		return ret;
++
++	s->clk = devm_clk_get(dev, "mclk");
++	if (IS_ERR(s->clk))
++		return dev_err_probe(dev, PTR_ERR(s->clk), "cannot get the clock\n");
++	device_property_read_u32(dev, "clock-frequency", &freq);
++	if (freq != SR130PC20_MCLK_FREQ)
++		return dev_err_probe(dev, -EINVAL, "only a 24 MHz clock is supported\n");
++	ret = clk_set_rate(s->clk, freq);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot set the clock rate\n");
++
++	s->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(s->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(s->reset_gpio), "cannot get the reset GPIO\n");
++	s->standby_gpio = devm_gpiod_get(dev, "standby", GPIOD_OUT_HIGH);
++	if (IS_ERR(s->standby_gpio))
++		return dev_err_probe(dev, PTR_ERR(s->standby_gpio), "cannot get the standby GPIO\n");
++
++	for (i = 0; i < SR130PC20_NUM_SUPPLIES; i++)
++		s->supplies[i].supply = sr130pc20_supply_names[i];
++	ret = devm_regulator_bulk_get(dev, SR130PC20_NUM_SUPPLIES, s->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot get the supplies\n");
++
++	/* this also sets the client data to the subdev */
++	v4l2_i2c_subdev_init(&s->sd, client, &sr130pc20_subdev_ops);
++	s->sd.internal_ops = &sr130pc20_internal_ops;
++	s->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	s->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&s->sd.entity, 1, &s->pad);
++	if (ret)
++		return ret;
++
++	ret = v4l2_subdev_init_finalize(&s->sd);
++	if (ret)
++		goto err_entity;
++
++	ret = sr130pc20_power_on(dev);
++	if (ret) {
++		dev_err_probe(dev, ret, "cannot power on\n");
++		goto err_subdev;
++	}
++	ret = sr130pc20_read_id(s, &id);
++	if (ret) {
++		dev_err_probe(dev, ret, "the sensor does not answer\n");
++		goto err_power;
++	}
++	if (id != SR130PC20_CHIP_ID)
++		dev_warn(dev, "unexpected chip id 0x%02x\n", id);
++	dev_info(dev, "SR130PC20 found, chip id 0x%02x\n", id);
++
++	pm_runtime_set_active(dev);
++	pm_runtime_get_noresume(dev);
++	pm_runtime_enable(dev);
++	pm_runtime_set_autosuspend_delay(dev, 3000);
++	pm_runtime_use_autosuspend(dev);
++
++	ret = v4l2_async_register_subdev_sensor(&s->sd);
++	if (ret) {
++		dev_err_probe(dev, ret, "cannot register the subdev\n");
++		goto err_pm;
++	}
++
++	pm_runtime_put_autosuspend(dev);
++	return 0;
++
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	pm_runtime_set_suspended(dev);
++err_power:
++	sr130pc20_power_off(dev);
++err_subdev:
++	v4l2_subdev_cleanup(&s->sd);
++err_entity:
++	media_entity_cleanup(&s->sd.entity);
++	return ret;
++}
++
++static void sr130pc20_remove(struct i2c_client *client)
++{
++	struct sr130pc20 *s = to_sr130pc20(i2c_get_clientdata(client));
++
++	v4l2_async_unregister_subdev(&s->sd);
++	v4l2_subdev_cleanup(&s->sd);
++	media_entity_cleanup(&s->sd.entity);
++
++	pm_runtime_disable(s->dev);
++	if (!pm_runtime_status_suspended(s->dev))
++		sr130pc20_power_off(s->dev);
++	pm_runtime_set_suspended(s->dev);
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(sr130pc20_pm_ops, sr130pc20_power_off,
++				 sr130pc20_power_on, NULL);
++
++static const struct of_device_id sr130pc20_of_match[] = {
++	{ .compatible = "siliconfile,sr130pc20" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sr130pc20_of_match);
++
++static struct i2c_driver sr130pc20_driver = {
++	.driver = {
++		.name = "sr130pc20",
++		.of_match_table = sr130pc20_of_match,
++		.pm = pm_ptr(&sr130pc20_pm_ops),
++	},
++	.probe = sr130pc20_probe,
++	.remove = sr130pc20_remove,
++};
++module_i2c_driver(sr130pc20_driver);
++
++MODULE_DESCRIPTION("SiliconFile SR130PC20 camera sensor driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/sr130pc20_regs.h b/drivers/media/i2c/sr130pc20_regs.h
+new file mode 100644
+index 000000000..944fcc2c3
+--- /dev/null
++++ b/drivers/media/i2c/sr130pc20_regs.h
+@@ -0,0 +1,1194 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Generated by extract_tables.py from Samsung's GPL kernel for the SM-T310 (lt01). */
++
++static const u16 sr130pc20_init_regs[] = {
++	0x0300,
++	0x0101,
++	0x0103,
++	0x0101,
++	0x0800,
++	0x0937,
++	0x0a33,
++	0xd005,
++	0xd130,
++	0xd201,
++	0xd320,
++	0xd085,
++	0xd085,
++	0xd085,
++	0xd095,
++	0x1011,
++	0x1190,
++	0x1200,
++	0x1488,
++	0x0300,
++	0x2000,
++	0x2104,
++	0x2200,
++	0x2304,
++	0x2403,
++	0x25c0,
++	0x2605,
++	0x2700,
++	0x4001,
++	0x4118,
++	0x4200,
++	0x4364,
++	0x8008,
++	0x8197,
++	0x8290,
++	0x8330,
++	0x84cc,
++	0x8500,
++	0x86d4,
++	0x870f,
++	0x8834,
++	0x900c,
++	0x910c,
++	0x92f0,
++	0x93e8,
++	0x9495,
++	0x9590,
++	0x9838,
++	0xa001,
++	0xa201,
++	0xa401,
++	0xa601,
++	0xa800,
++	0xaa00,
++	0xac00,
++	0xae00,
++	0x9900,
++	0x9a00,
++	0x9b00,
++	0x9c00,
++	0x0302,
++	0x1200,
++	0x1400,
++	0x1500,
++	0x184c,
++	0x1900,
++	0x1a39,
++	0x1b00,
++	0x1c1a,
++	0x1d14,
++	0x1e30,
++	0x1f10,
++	0x2077,
++	0x21de,
++	0x22a7,
++	0x2330,
++	0x2477,
++	0x2510,
++	0x2610,
++	0x273c,
++	0x2b80,
++	0x2c02,
++	0x2da0,
++	0x2e00,
++	0x2fa7,
++	0x3000,
++	0x3199,
++	0x3200,
++	0x3300,
++	0x3422,
++	0x3601,
++	0x3701,
++	0x3888,
++	0x3988,
++	0x3d03,
++	0x3e0d,
++	0x3f02,
++	0x49d1,
++	0x4a14,
++	0x5021,
++	0x5201,
++	0x5381,
++	0x5410,
++	0x551c,
++	0x5611,
++	0x5818,
++	0x5916,
++	0x5da2,
++	0x5e5a,
++	0x6093,
++	0x61a4,
++	0x6294,
++	0x63a3,
++	0x6494,
++	0x65a3,
++	0x670c,
++	0x680c,
++	0x690c,
++	0x6ab4,
++	0x6bc4,
++	0x6cb5,
++	0x6dc2,
++	0x6eb5,
++	0x6fc0,
++	0x70b6,
++	0x71b8,
++	0x7295,
++	0x73a2,
++	0x7495,
++	0x75a2,
++	0x7695,
++	0x77a2,
++	0x7c92,
++	0x7dff,
++	0x8001,
++	0x818a,
++	0x821e,
++	0x8336,
++	0x8489,
++	0x858b,
++	0x8689,
++	0x878b,
++	0x88ab,
++	0x89bc,
++	0x8aac,
++	0x8bba,
++	0x8cad,
++	0x8db8,
++	0x8eae,
++	0x8fb2,
++	0x90b3,
++	0x91b7,
++	0x9252,
++	0x936a,
++	0x9489,
++	0x958b,
++	0x9689,
++	0x978b,
++	0xa002,
++	0xa186,
++	0xa202,
++	0xa386,
++	0xa486,
++	0xa502,
++	0xa686,
++	0xa702,
++	0xa892,
++	0xa994,
++	0xaa92,
++	0xab94,
++	0xac1c,
++	0xad22,
++	0xae1c,
++	0xaf22,
++	0xb0a4,
++	0xb1ae,
++	0xb2a4,
++	0xb3ae,
++	0xb4a6,
++	0xb5ac,
++	0xb6a6,
++	0xb7ac,
++	0xb8a6,
++	0xb9ab,
++	0xbaa6,
++	0xbbab,
++	0xbca6,
++	0xbdab,
++	0xbea6,
++	0xbfab,
++	0xc437,
++	0xc552,
++	0xc66b,
++	0xc786,
++	0xc838,
++	0xc950,
++	0xca38,
++	0xcb50,
++	0xcc6c,
++	0xcd84,
++	0xce6c,
++	0xcf84,
++	0xdc00,
++	0xddaf,
++	0xde00,
++	0xdf90,
++	0xd010,
++	0xd114,
++	0xd220,
++	0xd300,
++	0xd40c,
++	0xd50c,
++	0xd6f0,
++	0xd7e8,
++	0xea8a,
++	0xf001,
++	0xf101,
++	0xf201,
++	0xf301,
++	0xf401,
++	0xf500,
++	0x0310,
++	0x1001,
++	0x1103,
++	0x1230,
++	0x1302,
++	0x3400,
++	0x3701,
++	0x3f04,
++	0x4080,
++	0x4880,
++	0x5300,
++	0x5530,
++	0x604f,
++	0x6183,
++	0x6280,
++	0x63ff,
++	0x64c0,
++	0x66e4,
++	0x6703,
++	0x7601,
++	0x7904,
++	0x0310,
++	0x8000,
++	0xf500,
++	0x0311,
++	0x103f,
++	0x1120,
++	0x1280,
++	0x13b8,
++	0x30ba,
++	0x3110,
++	0x3250,
++	0x331d,
++	0x3420,
++	0x351f,
++	0x36b0,
++	0x3718,
++	0x3850,
++	0x391d,
++	0x3a20,
++	0x3b1f,
++	0x3c3f,
++	0x3d16,
++	0x3e30,
++	0x3f1a,
++	0x4060,
++	0x411a,
++	0x4298,
++	0x4328,
++	0x4465,
++	0x4516,
++	0x4630,
++	0x4734,
++	0x4890,
++	0x492a,
++	0x4a65,
++	0x4b18,
++	0x4c31,
++	0x4d36,
++	0x4e80,
++	0x4f30,
++	0x5065,
++	0x5119,
++	0x5231,
++	0x5336,
++	0x5a3f,
++	0x5b00,
++	0x5c9f,
++	0x603f,
++	0x620f,
++	0x650c,
++	0x660c,
++	0x6700,
++	0x700c,
++	0x75a0,
++	0x7db4,
++	0x9608,
++	0x9714,
++	0x98f5,
++	0x992a,
++	0x9a20,
++	0x0312,
++	0x200f,
++	0x210f,
++	0x2500,
++	0x2a01,
++	0x2e00,
++	0x3035,
++	0x31a0,
++	0x32b0,
++	0x33c0,
++	0x34d0,
++	0x35e0,
++	0x36ff,
++	0x4083,
++	0x4120,
++	0x4208,
++	0x4310,
++	0x4410,
++	0x4550,
++	0x4683,
++	0x4720,
++	0x4808,
++	0x4910,
++	0x4a10,
++	0x4b50,
++	0x4c80,
++	0x4d48,
++	0x4e30,
++	0x4f30,
++	0x5012,
++	0x5170,
++	0x52a8,
++	0x5330,
++	0x5428,
++	0x553e,
++	0x5667,
++	0x576a,
++	0x58a0,
++	0x5940,
++	0x5a28,
++	0x5b3f,
++	0x5c68,
++	0x5d70,
++	0x5ea0,
++	0x5f40,
++	0x6029,
++	0x613f,
++	0x6269,
++	0x636a,
++	0x7010,
++	0x710a,
++	0x7210,
++	0x730a,
++	0x7418,
++	0x7512,
++	0x8020,
++	0x8140,
++	0x8265,
++	0x851a,
++	0x8800,
++	0x8900,
++	0x905d,
++	0xad07,
++	0xae07,
++	0xaf07,
++	0xc558,
++	0xc620,
++	0xd088,
++	0xd180,
++	0xd217,
++	0xd300,
++	0xd400,
++	0xd50f,
++	0xd6ff,
++	0xd7ff,
++	0xd800,
++	0xd904,
++	0xdb38,
++	0xd904,
++	0xe001,
++	0x0313,
++	0x10c5,
++	0x117b,
++	0x120e,
++	0x1400,
++	0x1511,
++	0x1830,
++	0x2015,
++	0x2113,
++	0x2233,
++	0x2308,
++	0x241a,
++	0x2506,
++	0x2618,
++	0x2730,
++	0x2910,
++	0x2a30,
++	0x2b03,
++	0x2c03,
++	0x2d0c,
++	0x2e12,
++	0x2f12,
++	0x500a,
++	0x5307,
++	0x510c,
++	0x5407,
++	0x520b,
++	0x5508,
++	0x560a,
++	0x5907,
++	0x570c,
++	0x5a07,
++	0x580b,
++	0x5b08,
++	0x5c08,
++	0x5f07,
++	0x5d14,
++	0x6012,
++	0x5e0a,
++	0x6108,
++	0x6208,
++	0x6506,
++	0x6308,
++	0x6606,
++	0x6408,
++	0x6706,
++	0x6807,
++	0x6b05,
++	0x6907,
++	0x6c05,
++	0x6a07,
++	0x6d05,
++	0x6e0a,
++	0x7109,
++	0x6f0a,
++	0x7209,
++	0x700a,
++	0x7309,
++	0x80c1,
++	0x811f,
++	0x82e1,
++	0x8333,
++	0x9005,
++	0x9105,
++	0x9233,
++	0x9330,
++	0x9403,
++	0x9514,
++	0x9730,
++	0x9930,
++	0xa002,
++	0xa103,
++	0xa202,
++	0xa303,
++	0xa403,
++	0xa504,
++	0xa607,
++	0xa708,
++	0xa807,
++	0xa908,
++	0xaa07,
++	0xab08,
++	0xb010,
++	0xb310,
++	0xb11e,
++	0xb41e,
++	0xb21f,
++	0xb51e,
++	0xb610,
++	0xb910,
++	0xb71e,
++	0xba1e,
++	0xb81f,
++	0xbb1e,
++	0xbc20,
++	0xbf1e,
++	0xbd25,
++	0xc023,
++	0xbe24,
++	0xc122,
++	0xc223,
++	0xc523,
++	0xc329,
++	0xc629,
++	0xc425,
++	0xc725,
++	0xc81c,
++	0xcb1c,
++	0xc925,
++	0xcc25,
++	0xca23,
++	0xcd23,
++	0xce1c,
++	0xd11c,
++	0xcf25,
++	0xd225,
++	0xd023,
++	0xd323,
++	0x0314,
++	0x1031,
++	0x1480,
++	0x1580,
++	0x1680,
++	0x1780,
++	0x1880,
++	0x1980,
++	0x2060,
++	0x2180,
++	0x2280,
++	0x2380,
++	0x2480,
++	0x30c8,
++	0x312b,
++	0x3200,
++	0x3300,
++	0x3490,
++	0x4056,
++	0x413a,
++	0x4237,
++	0x433a,
++	0x0315,
++	0x1021,
++	0x1444,
++	0x1534,
++	0x1626,
++	0x172f,
++	0x30dd,
++	0x3162,
++	0x3205,
++	0x3326,
++	0x34bd,
++	0x3517,
++	0x3618,
++	0x3738,
++	0x38d0,
++	0x40b0,
++	0x4130,
++	0x4200,
++	0x4300,
++	0x4400,
++	0x4500,
++	0x4699,
++	0x4719,
++	0x4800,
++	0x5016,
++	0x51b2,
++	0x521c,
++	0x5306,
++	0x5420,
++	0x55a6,
++	0x560e,
++	0x57b2,
++	0x5824,
++	0x0316,
++	0x1031,
++	0x187e,
++	0x197d,
++	0x1a0e,
++	0x1b01,
++	0x1cdc,
++	0x1dfe,
++	0x3000,
++	0x3107,
++	0x321a,
++	0x3335,
++	0x345a,
++	0x357c,
++	0x3696,
++	0x37a9,
++	0x38b7,
++	0x39c6,
++	0x3ad2,
++	0x3bdc,
++	0x3ce4,
++	0x3deb,
++	0x3ef1,
++	0x3ff5,
++	0x40f9,
++	0x41fd,
++	0x42ff,
++	0x5000,
++	0x5103,
++	0x5213,
++	0x532e,
++	0x5459,
++	0x5579,
++	0x5690,
++	0x57a3,
++	0x58b4,
++	0x59c2,
++	0x5acd,
++	0x5bd7,
++	0x5ce0,
++	0x5de5,
++	0x5ee9,
++	0x5fee,
++	0x60f1,
++	0x61f3,
++	0x62f6,
++	0x7003,
++	0x7111,
++	0x721f,
++	0x7337,
++	0x7452,
++	0x756c,
++	0x7685,
++	0x779a,
++	0x78ad,
++	0x79bd,
++	0x7acb,
++	0x7bd6,
++	0x7ce0,
++	0x7de8,
++	0x7eef,
++	0x7ff4,
++	0x80f8,
++	0x81fb,
++	0x82fe,
++	0x0324,
++	0x60c5,
++	0x6104,
++	0x6408,
++	0x6500,
++	0x6626,
++	0x6700,
++	0x0313,
++	0x1831,
++	0x7402,
++	0x750d,
++	0x760d,
++	0x7710,
++	0x7808,
++	0x7910,
++	0x81df,
++	0x8690,
++	0x8790,
++	0x962a,
++	0x0312,
++	0xd088,
++	0xd9e4,
++	0x0318,
++	0x1400,
++	0x0320,
++	0x111c,
++	0x1830,
++	0x1a08,
++	0x2045,
++	0x2130,
++	0x2210,
++	0x2300,
++	0x2400,
++	0x28e7,
++	0x290d,
++	0x2afd,
++	0x2bf8,
++	0x2cc3,
++	0x2d5f,
++	0x2e33,
++	0x30f8,
++	0x3203,
++	0x332e,
++	0x3430,
++	0x35d4,
++	0x36ff,
++	0x3732,
++	0x3804,
++	0x3922,
++	0x3ade,
++	0x3b22,
++	0x3cde,
++	0x3de1,
++	0x5045,
++	0x5188,
++	0x561a,
++	0x5780,
++	0x580e,
++	0x596a,
++	0x5a04,
++	0x5e9d,
++	0x5f76,
++	0x7033,
++	0x7182,
++	0x7621,
++	0x7771,
++	0x7822,
++	0x7923,
++	0x7a23,
++	0x7b22,
++	0x7d23,
++	0x8301,
++	0x845f,
++	0x8590,
++	0x8601,
++	0x8790,
++	0x8805,
++	0x89b8,
++	0x8ad8,
++	0xa505,
++	0xa67e,
++	0xa740,
++	0x8b75,
++	0x8c30,
++	0x8d61,
++	0x8ea8,
++	0x9c09,
++	0x9d60,
++	0x9e01,
++	0x9f90,
++	0x989d,
++	0xb016,
++	0xb114,
++	0xb2f8,
++	0xb314,
++	0xb41b,
++	0xb546,
++	0xb631,
++	0xb729,
++	0xb826,
++	0xb924,
++	0xba22,
++	0xbb42,
++	0xbc41,
++	0xbd40,
++	0xc010,
++	0xc138,
++	0xc238,
++	0xc338,
++	0xc407,
++	0xc880,
++	0xc980,
++	0x109c,
++	0x0321,
++	0x2011,
++	0x2111,
++	0x2211,
++	0x2311,
++	0x2412,
++	0x2522,
++	0x2622,
++	0x2721,
++	0x2812,
++	0x2922,
++	0x2a22,
++	0x2b21,
++	0x2c12,
++	0x2d23,
++	0x2e32,
++	0x2f21,
++	0x3012,
++	0x3123,
++	0x3232,
++	0x3321,
++	0x3412,
++	0x3522,
++	0x3622,
++	0x3721,
++	0x3812,
++	0x3922,
++	0x3a22,
++	0x3b21,
++	0x3c11,
++	0x3d11,
++	0x3e11,
++	0x3f11,
++	0x0322,
++	0x10fd,
++	0x112e,
++	0x1901,
++	0x2030,
++	0x2140,
++	0x2401,
++	0x257e,
++	0x3080,
++	0x3180,
++	0x3811,
++	0x3934,
++	0x40e8,
++	0x4143,
++	0x4222,
++	0x43f3,
++	0x4454,
++	0x4522,
++	0x4600,
++	0x480a,
++	0x50b2,
++	0x5181,
++	0x5298,
++	0x8038,
++	0x8120,
++	0x8238,
++	0x8356,
++	0x8420,
++	0x8552,
++	0x8620,
++	0x8745,
++	0x883a,
++	0x8933,
++	0x8a2c,
++	0x8b42,
++	0x8c3d,
++	0x8d30,
++	0x8e2c,
++	0x8f5a,
++	0x9059,
++	0x9155,
++	0x924e,
++	0x9344,
++	0x943a,
++	0x9534,
++	0x962c,
++	0x9723,
++	0x9820,
++	0x991f,
++	0x9a1f,
++	0x9b77,
++	0x9c77,
++	0x9d48,
++	0x9e38,
++	0x9f30,
++	0xa040,
++	0xa121,
++	0xa26f,
++	0xa3ff,
++	0xa414,
++	0xa544,
++	0xa6cf,
++	0xad40,
++	0xae4a,
++	0xaf2a,
++	0xb028,
++	0xb100,
++	0xb4bf,
++	0xb8a1,
++	0xb900,
++	0x0300,
++	0xd005,
++	0xd130,
++	0xd205,
++	0xd320,
++	0xd085,
++	0xd085,
++	0xd085,
++	0xd095,
++	0x0348,
++	0x101c,
++	0x1100,
++	0x1200,
++	0x1400,
++	0x1604,
++	0x1700,
++	0x1880,
++	0x1900,
++	0x1aa0,
++	0x1c02,
++	0x1d0e,
++	0x1e07,
++	0x1f08,
++	0x2200,
++	0x2301,
++	0x241e,
++	0x2500,
++	0x2600,
++	0x2708,
++	0x2800,
++	0x3005,
++	0x3100,
++	0x3207,
++	0x3309,
++	0x3401,
++	0x3501,
++	0x0300,
++	0x0101,
++};
++
++static const u16 sr130pc20_preview_mode[] = {
++	0x0300,
++	0x0101,
++	0xd005,
++	0x0320,
++	0x101c,
++	0x0322,
++	0x107d,
++	0x0311,
++	0x5b00,
++	0x0312,
++	0x200f,
++	0x210f,
++	0xd217,
++	0xd50f,
++	0xd7ff,
++	0x0313,
++	0x10c4,
++	0x80c0,
++	0x0318,
++	0x1443,
++	0x0320,
++	0x109c,
++	0x0322,
++	0x10fd,
++	0x0300,
++	0xd005,
++	0xd130,
++	0xd205,
++	0xd320,
++	0xd085,
++	0xd085,
++	0xd085,
++	0xd095,
++	0x0348,
++	0x101c,
++	0x1100,
++	0x1200,
++	0x1400,
++	0x1604,
++	0x1700,
++	0x1880,
++	0x1900,
++	0x1aa0,
++	0x1c02,
++	0x1d0e,
++	0x1e07,
++	0x1f08,
++	0x2200,
++	0x2301,
++	0x241e,
++	0x2500,
++	0x2600,
++	0x2708,
++	0x2800,
++	0x3207,
++	0x3309,
++	0x3401,
++	0x3501,
++	0x0300,
++	0x0100,
++};
++
++static const u16 sr130pc20_stop_stream[] = {
++	0x0300,
++	0x0101,
++};
++
++static const u16 sr130pc20_640_480[] = {
++	0x0300,
++	0x0101,
++	0x0300,
++	0x1011,
++	0x0318,
++	0x1000,
++	0x0348,
++	0x3005,
++	0x3100,
++};
++
++static const u16 sr130pc20_640_360[] = {
++	0x0300,
++	0x0101,
++	0x0300,
++	0x1011,
++	0x0318,
++	0x1007,
++	0x1200,
++	0x2005,
++	0x2100,
++	0x2201,
++	0x23e0,
++	0x2400,
++	0x2500,
++	0x2600,
++	0x273c,
++	0x2805,
++	0x2900,
++	0x2a01,
++	0x2ba4,
++	0x2c08,
++	0x2d00,
++	0x2e08,
++	0x2f00,
++	0x3004,
++	0x0348,
++	0x3005,
++	0x3100,
++};
++
++static const u16 sr130pc20_352_288[] = {
++	0x0300,
++	0x0101,
++	0x0300,
++	0x1011,
++	0x0318,
++	0x1007,
++	0x1200,
++	0x2003,
++	0x2100,
++	0x2201,
++	0x2320,
++	0x2400,
++	0x2520,
++	0x2600,
++	0x2700,
++	0x2802,
++	0x29e0,
++	0x2a01,
++	0x2b20,
++	0x2c0d,
++	0x2d55,
++	0x2e0d,
++	0x2f55,
++	0x3051,
++	0x0348,
++	0x3002,
++	0x31c0,
++};
++
++static const u16 sr130pc20_320_240[] = {
++	0x0300,
++	0x0101,
++	0x0300,
++	0x1023,
++	0x0318,
++	0x1000,
++	0x0348,
++	0x3002,
++	0x3180,
++};
++
++static const u16 sr130pc20_fps_auto[] = {
++	0x0300,
++	0x0101,
++	0x1190,
++	0x4200,
++	0x4364,
++	0x0320,
++	0x101c,
++	0x0322,
++	0x10fd,
++	0x0310,
++	0x411a,
++	0x604f,
++	0x63ff,
++	0x0322,
++	0x8f5a,
++	0x9059,
++	0x9155,
++	0x924e,
++	0x9344,
++	0x943a,
++	0x0320,
++	0x2afd,
++	0x2bf8,
++	0x8301,
++	0x845f,
++	0x8590,
++	0x8601,
++	0x8790,
++	0x8805,
++	0x89b8,
++	0x8ad8,
++	0xa505,
++	0xa67e,
++	0xa740,
++	0x8b75,
++	0x8c30,
++	0x8d61,
++	0x8ea8,
++	0x9c09,
++	0x9d60,
++	0x9e01,
++	0x9f90,
++	0x989d,
++	0x0320,
++	0x109c,
++	0x0322,
++	0x10fd,
++	0x0300,
++	0x1190,
++	0x0300,
++	0x0101,
++	0x0300,
++	0x0100,
++};
++
++static const u16 sr130pc20_1280_960[] = {
++	0x0300,
++	0x0101,
++	0x0300,
++	0x1000,
++	0x0318,
++	0x1000,
++	0x0348,
++	0x300a,
++	0x3100,
++	0x0300,
++	0x0100,
++};
++
++static const u16 sr130pc20_1280_720[] = {
++	0x0300,
++	0x0101,
++	0x0300,
++	0x1000,
++	0x0318,
++	0x1007,
++	0x1200,
++	0x2005,
++	0x2100,
++	0x2203,
++	0x23c0,
++	0x2400,
++	0x2500,
++	0x2600,
++	0x2778,
++	0x2805,
++	0x2900,
++	0x2a03,
++	0x2b48,
++	0x2c08,
++	0x2d00,
++	0x2e08,
++	0x2f00,
++	0x3004,
++	0x0348,
++	0x300a,
++	0x3100,
++	0x0300,
++	0x0100,
++};
++
++static const u16 sr130pc20_capture_mode[] = {
++	0x0300,
++	0x0101,
++	0xd005,
++	0x0322,
++	0x107d,
++	0x0302,
++	0x2faa,
++	0x0311,
++	0x5b00,
++	0x0312,
++	0x200f,
++	0x210f,
++	0xd267,
++	0xd502,
++	0xd718,
++	0x0313,
++	0x10c5,
++	0x80c1,
++	0x0318,
++	0x1400,
++	0x0300,
++	0xd005,
++	0xd130,
++	0xd201,
++	0xd320,
++	0xd085,
++	0xd085,
++	0xd085,
++	0xd095,
++	0x0348,
++	0x101c,
++	0x1100,
++	0x1200,
++	0x1400,
++	0x1604,
++	0x1700,
++	0x1880,
++	0x1900,
++	0x1aa0,
++	0x1c02,
++	0x1d0d,
++	0x1e0f,
++	0x1f0a,
++	0x2200,
++	0x2301,
++	0x241e,
++	0x2500,
++	0x2600,
++	0x2708,
++	0x2800,
++	0x320d,
++	0x330b,
++	0x3402,
++	0x3504,
++	0x3601,
++	0x3709,
++	0x0300,
++	0x0100,
++};

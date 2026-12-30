@@ -1,0 +1,25 @@
+#!/bin/sh
+# Prepare a camera for capture and print its video device.
+#   camera-setup rear|front [WIDTHxHEIGHT]
+# Rear (ISX012): 1280x720 1024x768 800x480 720x480 640x480 320x240 176x144, default 1280x720
+# Front (SR130PC20): 640x480 640x360 352x288 320x240, default 640x480
+# The capture device forgets its format when it is opened, so give the size again to the program
+# that captures, in the same command, for example:
+#   v4l2-ctl -d $(camera-setup front) --set-fmt-video=width=640,height=480,pixelformat=YUYV \
+#            --stream-mmap --stream-count=30 --stream-to=front.yuv
+set -e
+case "$1" in
+rear)  sensor='isx012 0-003d'; csis=s5p-mipi-csis.0; fimc=FIMC.0; dev=fimc.0.capture; size=${2:-1280x720} ;;
+front) sensor='sr130pc20 0-0020'; csis=s5p-mipi-csis.1; fimc=FIMC.1; dev=fimc.1.capture; size=${2:-640x480} ;;
+*) echo "usage: $0 rear|front [WIDTHxHEIGHT]" >&2; exit 1 ;;
+esac
+case "$size" in *x*) ;; *) echo "size must be WIDTHxHEIGHT" >&2; exit 1 ;; esac
+
+media-ctl -l "\"$csis\":1 -> \"$fimc\":0 [1]"
+media-ctl -V "\"$sensor\":0 [fmt:VYUY8_2X8/$size]"
+# the sensor may round to its nearest size: use what it chose
+size=$(media-ctl --get-v4l2 "\"$sensor\":0" | sed -n 's/.*fmt:[^/]*\/\([0-9]*x[0-9]*\).*/\1/p')
+media-ctl -V "\"$csis\":0 [fmt:VYUY8_2X8/$size]"
+media-ctl -V "\"$fimc\":0 [fmt:VYUY8_2X8/$size]"
+media-ctl -V "\"$fimc\":2 [fmt:YUYV8_2X8/$size]"
+media-ctl -e "$dev"

@@ -2,6 +2,7 @@
 
 On top of Linux 7.2.9, applied in order. They come from [exynos4-mainline/linux](https://gitlab.com/exynos4-mainline/linux),
 tag `v7.1.1-exynos4`: only those this tablet uses, unchanged. Each file keeps its author.
+Patches from `0038` on are new, written for this tablet (see the end of the table).
 
 | File | Original commit |
 |---|---|
@@ -42,3 +43,7 @@ tag `v7.1.1-exynos4`: only those this tablet uses, unchanged. Each file keeps it
 | `0035` ARM: dts: samsung: exynos4212-tab3: Connect power supply node to fuel gauge | [74aec7fa8f](https://gitlab.com/exynos4-mainline/linux/-/commit/74aec7fa8f) |
 | `0036` ARM: dts: samsung: exynos4212-tab3: Use IRQ_TYPE_LEVEL_LOW for fuel alert | [cbae386bd4](https://gitlab.com/exynos4-mainline/linux/-/commit/cbae386bd4) |
 | `0037` phy: samsung: fix compilation error if extcon is module | [a5c7982784](https://gitlab.com/exynos4-mainline/linux/-/commit/a5c7982784) |
+| `0038` media: exynos4-is: fimc-capture: fix selection and failed stream start | new: a WARN on ACTIVE selection queries, and `-EBUSY` on every STREAMON after a sensor failed to start |
+| `0039` media: i2c: add Sony ISX012 camera sensor driver | new, power sequence and register tables from Samsung's GPL kernel |
+| `0040` media: i2c: add SiliconFile SR130PC20 camera sensor driver | new, power sequence and register tables from Samsung's GPL kernel |
+| `0041` ARM: dts: samsung: exynos4212-tab3: add the cameras | new, wiring from Samsung's GPL kernel |

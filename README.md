@@ -29,10 +29,11 @@ screen. There is no desktop.
 | USB to a PC | ✅ serial + network, with DHCP for the PC |
 | Charging, battery level | ✅ also from a PC |
 | Clock, temperature, CPU frequency | ✅ |
-| Sound (WM1811) | ✅ built-in speaker, with the included mixer settings; headphones and microphone not tested |
+| Sound (WM1811) | ✅ built-in speaker and microphone, with the included mixer settings; headphones not tested |
+| Cameras | ✅ rear 5 Mpx (preview up to 1280×720, continuous autofocus) and front 1.3 Mpx (up to 640×480): [how to use them](docs/HARDWARE.md#cameras) |
 | Accelerometer, magnetometer, light sensor | detected, values not checked |
 | microSD, USB host (OTG), suspend | not tested |
-| Cameras, GPS, infrared | ❌ no driver |
+| GPS, infrared | ❌ no driver |
 
 About 950 MB of RAM are available: the official device tree uses 1 GB of the 1.5 GB, because the
 rest needs special handling by Samsung's kernel.
@@ -50,7 +51,7 @@ and SSH key too: **do not share your `alpine.img.gz`**.
 
 | Path | Contents |
 |---|---|
-| `patches/` | 37 kernel patches on top of Linux 7.2.9 ([origin of each one](patches/README.md)) |
+| `patches/` | 41 kernel patches on top of Linux 7.2.9 ([origin of each one](patches/README.md)) |
 | `config/smt310_defconfig` | kernel configuration |
 | `initramfs/init` | sets up USB, then finds Alpine or starts rescue mode |
 | `rootfs/` | files added to Alpine |
@@ -62,6 +63,8 @@ and SSH key too: **do not share your `alpine.img.gz`**.
 
 - [exynos4-mainline/linux](https://gitlab.com/exynos4-mainline/linux): all the kernel patches. Most of
   the Galaxy Tab 3 work is by Artur Weber; the author of each patch is in its file
+- Samsung's GPL kernel for this tablet ([gr8nole/android_kernel_samsung_smdk4x12](https://github.com/gr8nole/android_kernel_samsung_smdk4x12)):
+  camera wiring, power sequences and register tables of the two camera drivers
 - [postmarketOS](https://postmarketos.org) (`samsung-lt01`, `linux-postmarketos-exynos4`): starting point
   of the kernel configuration, sound settings, boot image parameters
 - [gr8nole/proprietary_vendor_samsung](https://github.com/gr8nole/proprietary_vendor_samsung): firmware files
